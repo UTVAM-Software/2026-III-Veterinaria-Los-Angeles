@@ -366,7 +366,7 @@ $rol_texto = $_SESSION['rol_nombre'];
   <header class="encabezado-superior">
     <div class="marca">
       <div class="marca-icono">
-        <img src="LOGO.png" alt="Logo de la veterinaria">
+        <img src="/LOGO.png" alt="Logo de la veterinaria">
       </div>
       <div class="marca-texto">Veterinaria<br>Los Ángeles</div>
     </div>
