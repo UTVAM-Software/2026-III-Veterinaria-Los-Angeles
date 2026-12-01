@@ -1,14 +1,14 @@
 {
   "functions": {
-    "index.php": {
+    "api/index.php": {
       "runtime": "vercel-php@0.7.3"
     }
   },
   "redirects": [
-    { "source": "/", "destination": "/index.php?p=login", "permanent": false }
+    { "source": "/", "destination": "/api/index.php?p=login", "permanent": false }
   ],
   "rewrites": [
-    { "source": "/index.php", "destination": "/index.php" },
-    { "source": "/(.*)", "destination": "/index.php" }
+    { "source": "/index.php", "destination": "/api/index.php" },
+    { "source": "/(.*)", "destination": "/api/index.php" }
   ]
 }
