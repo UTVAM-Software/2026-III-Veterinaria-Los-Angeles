@@ -5,6 +5,10 @@
     }
   },
   "redirects": [
-    { "source": "/", "destination": "/index.php?p=login" }
+    { "source": "/", "destination": "/index.php?p=login", "permanent": false }
+  ],
+  "rewrites": [
+    { "source": "/index.php", "destination": "/index.php" },
+    { "source": "/(.*)", "destination": "/index.php" }
   ]
 }
