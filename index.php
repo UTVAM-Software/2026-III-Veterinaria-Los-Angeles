@@ -1,11 +1,34 @@
 <?php
-// Las credenciales vienen de config/conexion.php (ese archivo NO se sube a GitHub).
-require_once __DIR__ . '/config/conexion.php';
+// Conexion a la base de datos.
+// - En Vercel (produccion): se arma con variables de entorno (DB_HOST, DB_NAME, DB_USER, DB_PASS, DB_PORT).
+// - En local (WAMP / instalador Linux): se usa config/conexion.php, que NO se sube a GitHub.
+if (getenv('DB_HOST') && getenv('DB_NAME') && getenv('DB_USER')) {
+    $db_host = getenv('DB_HOST');
+    $db_port = getenv('DB_PORT') ?: '3306';
+    $db_name = getenv('DB_NAME');
+    $db_user = getenv('DB_USER');
+    $db_pass = getenv('DB_PASS') ?: '';
+    try {
+        $pdo = new PDO("mysql:host=$db_host;port=$db_port;dbname=$db_name;charset=utf8mb4", $db_user, $db_pass);
+        $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    } catch (PDOException $e) {
+        die("Error de conexión al servidor de base de datos.");
+    }
+} else {
+    require_once __DIR__ . '/config/conexion.php';
+}
 
-// Devuelve la conexion $pdo que crea conexion.php
+// Devuelve la conexion $pdo que ya se armó arriba
 function conectar() {
     global $pdo;
     return $pdo;
+}
+
+// Respaldo por si el servidor no trae la extensión mbstring (cuenta letras, no bytes)
+if (!function_exists('mb_strlen')) {
+    function mb_strlen($texto, $codificacion = null) {
+        return preg_match_all('/./us', $texto, $m);
+    }
 }
 function e($texto) {
     return htmlspecialchars((string)$texto, ENT_QUOTES, 'UTF-8');
@@ -126,6 +149,110 @@ function preparar_uploads() {
     if (!file_exists('uploads/index.php')) {
         @file_put_contents('uploads/index.php', "<?php\n// Carpeta de fotos de pacientes. Este archivo evita que se pueda ver la lista de archivos.\nhttp_response_code(403);\n");
     }
+}
+
+// ===== Fotos: en Vercel se guardan en Cellar (almacenamiento S3 de Clever Cloud), =====
+// ===== porque Vercel borra cualquier archivo subido localmente. En local (WAMP/instalador) =====
+// ===== se siguen guardando en la carpeta uploads/, como antes. =====
+
+function usar_cellar() {
+    return (bool) (getenv('CELLAR_KEY_ID') && getenv('CELLAR_KEY_SECRET') && getenv('CELLAR_BUCKET'));
+}
+
+// Envía una petición firmada (AWS Signature V4) a Cellar. Sin librerías externas.
+function cellar_request($metodo, $llave, $cuerpo = '', $tipo_contenido = 'application/octet-stream') {
+    $host = getenv('CELLAR_HOST') ?: 'cellar-c2.services.clever-cloud.com';
+    $bucket = getenv('CELLAR_BUCKET');
+    $key_id = getenv('CELLAR_KEY_ID');
+    $key_secret = getenv('CELLAR_KEY_SECRET');
+    $region = 'us-east-1';
+    $servicio = 's3';
+
+    $host_virtual = $bucket . '.' . $host;
+    $ahora = gmdate('Ymd\THis\Z');
+    $fecha = gmdate('Ymd');
+    $payload_hash = hash('sha256', $cuerpo);
+
+    $encabezados = [
+        'host' => $host_virtual,
+        'x-amz-content-sha256' => $payload_hash,
+        'x-amz-date' => $ahora,
+    ];
+    if ($metodo === 'PUT') {
+        $encabezados['content-type'] = $tipo_contenido;
+        $encabezados['x-amz-acl'] = 'public-read';
+    }
+    ksort($encabezados);
+    $encabezados_firmados = implode(';', array_keys($encabezados));
+    $encabezados_canonicos = '';
+    foreach ($encabezados as $k => $v) { $encabezados_canonicos .= $k . ':' . $v . "\n"; }
+
+    $uri = '/' . str_replace('%2F', '/', rawurlencode($llave));
+    $peticion_canonica = $metodo . "\n" . $uri . "\n\n" . $encabezados_canonicos . "\n" . $encabezados_firmados . "\n" . $payload_hash;
+
+    $ambito = $fecha . '/' . $region . '/' . $servicio . '/aws4_request';
+    $string_a_firmar = "AWS4-HMAC-SHA256\n" . $ahora . "\n" . $ambito . "\n" . hash('sha256', $peticion_canonica);
+
+    $k_fecha = hash_hmac('sha256', $fecha, 'AWS4' . $key_secret, true);
+    $k_region = hash_hmac('sha256', $region, $k_fecha, true);
+    $k_servicio = hash_hmac('sha256', $servicio, $k_region, true);
+    $k_firma = hash_hmac('sha256', 'aws4_request', $k_servicio, true);
+    $firma = hash_hmac('sha256', $string_a_firmar, $k_firma);
+
+    $autorizacion = "AWS4-HMAC-SHA256 Credential=$key_id/$ambito, SignedHeaders=$encabezados_firmados, Signature=$firma";
+
+    $encabezados_http = [
+        'Authorization: ' . $autorizacion,
+        'x-amz-content-sha256: ' . $payload_hash,
+        'x-amz-date: ' . $ahora,
+    ];
+    if ($metodo === 'PUT') {
+        $encabezados_http[] = 'Content-Type: ' . $tipo_contenido;
+        $encabezados_http[] = 'x-amz-acl: public-read';
+    }
+
+    $ch = curl_init('https://' . $host_virtual . $uri);
+    curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $metodo);
+    curl_setopt($ch, CURLOPT_HTTPHEADER, $encabezados_http);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    if ($metodo === 'PUT') { curl_setopt($ch, CURLOPT_POSTFIELDS, $cuerpo); }
+    curl_exec($ch);
+    $codigo = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    return $codigo >= 200 && $codigo < 300;
+}
+
+// Direccion para mostrar la foto en el navegador (<img src="...">)
+function foto_url($nombre) {
+    if (!$nombre) return '';
+    if (usar_cellar()) {
+        return 'https://' . getenv('CELLAR_BUCKET') . '.' . (getenv('CELLAR_HOST') ?: 'cellar-c2.services.clever-cloud.com') . '/' . rawurlencode(basename($nombre));
+    }
+    return 'uploads/' . basename($nombre);
+}
+
+// Guarda la foto recien subida (en Cellar o localmente, segun donde se esté corriendo)
+function foto_guardar($ruta_tmp, $nombre) {
+    if (!$nombre) return false;
+    if (usar_cellar()) {
+        $tipos = ['jpg' => 'image/jpeg', 'png' => 'image/png', 'webp' => 'image/webp', 'gif' => 'image/gif'];
+        $ext = strtolower(pathinfo($nombre, PATHINFO_EXTENSION));
+        $contenido = file_get_contents($ruta_tmp);
+        return cellar_request('PUT', basename($nombre), $contenido, $tipos[$ext] ?? 'application/octet-stream');
+    }
+    preparar_uploads();
+    return move_uploaded_file($ruta_tmp, 'uploads/' . basename($nombre));
+}
+
+// Borra una foto (en Cellar o localmente)
+function foto_borrar($nombre) {
+    if (!$nombre) return;
+    if (usar_cellar()) {
+        cellar_request('DELETE', basename($nombre));
+        return;
+    }
+    $ruta = 'uploads/' . basename($nombre);
+    if (file_exists($ruta)) { unlink($ruta); }
 }
 
 // El folio se asigna solo: el último número + 1 (ej. 0735 -> 0736)
@@ -856,15 +983,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $nuevo_id = 0;
         try {
             if ($foto_nombre) {
-                preparar_uploads();
-                move_uploaded_file($foto_tmp, 'uploads/' . $foto_nombre);
+                foto_guardar($foto_tmp, $foto_nombre);
             }
             if ($editando) {
                 $stmt = $pdo->prepare("UPDATE pacientes SET nombre=?, raza=?, sexo=?, color=?, edad=?, dueno_nombre=?, dueno_telefono=?, domicilio=?, foto=? WHERE id=?");
                 $stmt->execute([$v['nombre'], $v['raza'], $v['sexo'], $v['color'], $v['edad'], $v['dueno_nombre'], $v['dueno_telefono'], $v['domicilio'],
                     $foto_nombre ?: $actual['foto'], $id]);
-                if ($foto_nombre && !empty($actual['foto']) && file_exists('uploads/' . basename($actual['foto']))) {
-                    unlink('uploads/' . basename($actual['foto']));
+                if ($foto_nombre && !empty($actual['foto'])) {
+                    foto_borrar($actual['foto']);
                 }
                 $nuevo_id = (int)$id;
                 flash('ok', "Se actualizaron los datos de " . $v['nombre'] . ".");
@@ -875,7 +1001,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 flash('ok', "¡Listo! " . $v['nombre'] . " quedó registrado como paciente.");
             }
         } catch (PDOException $ex) {
-            if ($foto_nombre && file_exists('uploads/' . $foto_nombre)) { unlink('uploads/' . $foto_nombre); }
+            if ($foto_nombre) { foto_borrar($foto_nombre); }
             $errores[] = "No se pudo guardar por un problema del sistema. Intenta de nuevo en un momento.";
             $nuevo_id = 0;
         }
@@ -1022,7 +1148,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'elimi
     } else {
         try {
             $pdo->prepare("DELETE FROM pacientes WHERE id = ?")->execute([$id]);
-            if (!empty($p['foto']) && file_exists('uploads/' . basename($p['foto']))) { unlink('uploads/' . basename($p['foto'])); }
+            if (!empty($p['foto'])) { foto_borrar($p['foto']); }
             flash('ok', "Se eliminó a " . $p['nombre'] . " de la lista de pacientes.");
             header("Location: index.php?p=pacientes");
             exit();
@@ -1050,8 +1176,8 @@ vista_header();
 
 <div class="tarjeta-detalle" style="display:flex; gap:30px; align-items:flex-start; flex-wrap:wrap; margin-bottom:24px;">
     <div class="foto-caja">
-        <?php if (!empty($p['foto']) && file_exists('uploads/' . basename($p['foto']))): ?>
-            <img src="uploads/<?= e(basename($p['foto'])) ?>" alt="Foto de <?= e($p['nombre']) ?>" class="foto-mascota">
+        <?php if (!empty($p['foto'])): ?>
+            <img src="<?= e(foto_url($p['foto'])) ?>" alt="Foto de <?= e($p['nombre']) ?>" class="foto-mascota">
         <?php else: ?>
             <div style="padding:60px 20px; font-size:60px;">🐶</div>
             <p class="suave" style="font-weight:bold;">Sin fotografía registrada</p>
@@ -1500,8 +1626,8 @@ vista_header();
 
 <div class="tarjeta-detalle" style="display:flex; gap:30px; align-items:flex-start; flex-wrap:wrap;">
     <div class="foto-caja">
-        <?php if (!empty($h['foto']) && file_exists('uploads/' . basename($h['foto']))): ?>
-            <img src="uploads/<?= e(basename($h['foto'])) ?>" alt="Foto de <?= e($h['nombre']) ?>" class="foto-mascota">
+        <?php if (!empty($h['foto'])): ?>
+            <img src="<?= e(foto_url($h['foto'])) ?>" alt="Foto de <?= e($h['nombre']) ?>" class="foto-mascota">
         <?php else: ?>
             <div style="padding:60px 20px; font-size:60px;">🐶</div>
             <p class="suave" style="font-weight:bold;">Sin fotografía registrada</p>
@@ -2571,6 +2697,38 @@ vista_header();
 // =====================================================================
 // 6. ENRUTADOR   index.php?p=<pagina>
 // =====================================================================
+
+// En Vercel (produccion) las sesiones se guardan en la base de datos, porque el disco
+// es temporal y una sesión guardada en un archivo podría desaparecer entre una petición y
+// otra. En local (WAMP/instalador) se usan los archivos normales de PHP, sin cambios.
+if (getenv('DB_HOST')) {
+    $pdo_sesion = conectar();
+    session_set_save_handler(
+        function () { return true; },
+        function () { return true; },
+        function ($id) use ($pdo_sesion) {
+            $s = $pdo_sesion->prepare("SELECT datos FROM sesiones WHERE id = ? AND expira > ?");
+            $s->execute([$id, time()]);
+            $fila = $s->fetch();
+            return $fila ? $fila['datos'] : '';
+        },
+        function ($id, $datos) use ($pdo_sesion) {
+            $expira = time() + 4 * 3600;
+            $stmt = $pdo_sesion->prepare("INSERT INTO sesiones (id, datos, expira) VALUES (?, ?, ?)
+                ON DUPLICATE KEY UPDATE datos = VALUES(datos), expira = VALUES(expira)");
+            return $stmt->execute([$id, $datos, $expira]);
+        },
+        function ($id) use ($pdo_sesion) {
+            $stmt = $pdo_sesion->prepare("DELETE FROM sesiones WHERE id = ?");
+            return $stmt->execute([$id]);
+        },
+        function ($max) use ($pdo_sesion) {
+            $stmt = $pdo_sesion->prepare("DELETE FROM sesiones WHERE expira < ?");
+            return $stmt->execute([time()]);
+        }
+    );
+    register_shutdown_function('session_write_close');
+}
 session_start();
 $pdo = conectar();
 

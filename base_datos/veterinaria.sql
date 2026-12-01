@@ -154,3 +154,13 @@ CREATE TABLE `citas_medicas` (
   KEY `paciente_id` (`paciente_id`),
   CONSTRAINT `fk_citas_pacientes` FOREIGN KEY (`paciente_id`) REFERENCES `pacientes` (`id`) ON DELETE RESTRICT ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- SESIONES: usada solo en producción (Vercel) para que el inicio de sesión sobreviva
+-- entre peticiones, ya que el disco de Vercel es temporal. En local no se usa (PHP usa archivos).
+DROP TABLE IF EXISTS `sesiones`;
+CREATE TABLE `sesiones` (
+  `id` varchar(128) NOT NULL,
+  `datos` text,
+  `expira` int(11) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
